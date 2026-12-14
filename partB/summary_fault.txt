@@ -1,0 +1,10 @@
+=== Load Balancer Shutdown Summary ===
+Selection Algorithm: realtime
+Backend 1 (127.0.0.1:9001): 436 requests
+Backend 2 (127.0.0.1:9002): 126 requests
+Backend 3 (127.0.0.1:9003): 752 requests
+Backend 4 (127.0.0.1:9004): 691 requests
+Total Requests Forwarded: 2005
+Requests Failed (connect failed - ERR sent):          2
+Requests Failed (backend died before resp - ERR sent): 0
+Health log written to health_fault.log

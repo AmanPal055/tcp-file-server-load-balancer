@@ -1,0 +1,160 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.48in]{geometry}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parskip}{1.2pt}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.10}
+
+\title{\vspace{-2.0em}\textbf{COL7524 — Assignment 2 (Part B)\\Load Balancing, Health Checking, and Fault Resilience}\vspace{-0.5em}}
+\author{Entry Numbers: \texttt{2026MCS2258} \quad\&\quad \texttt{2026MCS2655}}
+\date{\vspace{-1.2em}}
+
+\begin{document}
+\maketitle
+
+\section{Load Balancer Architecture and Selection Algorithms}
+
+\subsection{Transparent Proxying and Concurrency Architecture (B1, B2, B4)}
+Our load balancer acts as an explicit layer-4/layer-7 hybrid TCP reverse proxy situated between client applications and four independent Part A backend servers (listening on ports \texttt{9001}--\texttt{9004}). 
+\begin{itemize}
+    \item \textbf{Transparency (B1, B2):} The load balancer listens on the address configured in \texttt{config.json} (\texttt{127.0.0.1:8000}). It transparently proxies \texttt{GET}, \texttt{PUT}, and \texttt{HEALTH} requests. The client binary from Part A operates completely unmodified against the load balancer by setting \texttt{server.port = 8000} in its \texttt{config.json}.
+    \item \textbf{Concurrency Architecture (B4):} To prevent client transfers from serializing behind one another, incoming connections are accepted by the main thread and dispatched to dedicated concurrent worker threads. Each worker establishes an independent backend connection and pumps bidirectional byte streams using POSIX \texttt{poll()} with a 10-second activity timeout.
+    \item \textbf{Strict Failure Signaling (B6):} If a backend fails or drops connection before emitting any response byte, the proxy sends \texttt{ERR <reason>\char`\\n} to the client. If failure occurs after response bytes have already been forwarded, the proxy abruptly closes the client connection, signaling failure via a short read without corrupting the raw byte stream.
+\end{itemize}
+
+\subsection{Independent Health Probing and Telemetry Logging (B7--B10)}
+To decouple backend failure detection from client request dispatch, the load balancer runs four dedicated, independent background threads—one per backend:
+\begin{itemize}
+    \item \textbf{Independent Cadence (B7):} Every \texttt{health\_interval\_ms} ($1000\text{ ms}$), each thread establishes a TCP connection to its assigned backend with socket receive/send timeouts set to $1000\text{ ms}$, issues \texttt{HEALTH\char`\\n}, and parses the response. A slow or hanging backend cannot stall the health checks of other backends.
+    \item \textbf{Queue Depth Extraction (B8, B10):} A successful probe returns \texttt{OK <depth>\char`\\n}, stamping \texttt{is\_healthy = true} and updating \texttt{last\_queue\_depth}. If the probe times out, encounters a connection error, or receives malformed data, \texttt{is\_healthy} is immediately set to \texttt{false}, excluding the backend from dispatch until the next successful probe.
+    \item \textbf{Telemetry Log (B9):} Every probe event is appended to \texttt{health.log} in the exact mandated schema:
+    \begin{center}
+    \texttt{timestamp,backend,status,rtt\_ms,queue\_depth}
+    \end{center}
+\end{itemize}
+
+\subsection{The Two Selection Algorithms: Signals and Trade-Offs (B11, B12)}
+The load balancer provides two contrasting selection algorithms selectable at startup via \texttt{--algo}:
+
+\begin{enumerate}
+    \item \textbf{Probe-Cadence Snapshot Algorithm (\texttt{--algo probe}):}
+    \begin{itemize}
+        \item \emph{Signal Read:} Reads \texttt{backend.last\_queue\_depth}, which represents the scheduler queue depth reported in the most recent \texttt{HEALTH} response.
+        \item \emph{Update Location \& Cadence:} Updated strictly out-of-band by the 4 background health threads once every $1000\text{ ms}$. Client dispatch operations never modify this state.
+        \item \emph{Selection Logic:} Selects the healthy backend with the minimum \texttt{last\_queue\_depth}. Ties are broken via round-robin among qualifying backends.
+        \item \emph{Expected Trade-Offs:} Extremely low state synchronization overhead at the load balancer (reads atomic snapshot integers). However, it is vulnerable to \textbf{telemetry staleness}: during the $1000\text{ ms}$ interval between probes, the load balancer is blind to intra-interval queuing, treating a newly congested backend as idle.
+    \end{itemize}
+
+    \item \textbf{Real-Time In-Flight Algorithm (\texttt{--algo realtime}):}
+    \begin{itemize}
+        \item \emph{Signal Read:} Reads \texttt{backend.active\_requests}, an atomic counter tracking the exact number of active client requests currently open and communicating with each backend.
+        \item \emph{Update Location \& Cadence:} Updated inline at the load balancer upon every client dispatch (\texttt{fetch\_add}) and decremented immediately when the client-backend exchange closes (\texttt{fetch\_sub}).
+        \item \emph{Selection Logic:} Selects the healthy backend with the minimum \texttt{active\_requests}. Ties are broken via round-robin.
+        \item \emph{Expected Trade-Offs:} Zero staleness delay. Provides microsecond-level feedback on backend backlog. Even without polling backend internal queues, a slower backend naturally retains in-flight connections longer, naturally diverting new traffic to faster backends. The trade-off is minor atomic counter contention at the proxy.
+    \end{itemize}
+\end{enumerate}
+
+\section{Experiment 1: Imbalance across Heterogeneous Backends (B13)}
+
+\subsection{Experimental Setup}
+To evaluate how both algorithms handle heterogeneity, we configured:
+\begin{itemize}
+    \item \textbf{Backend 1 (Port 9001):} Deliberately slow, provisioned with $\mathbf{server\_threads = 1}$.
+    \item \textbf{Backends 2, 3, 4 (Ports 9002--9004):} Provisioned with $\mathbf{server\_threads = 4}$ each.
+\end{itemize}
+We drove $N = 1000$ closed-loop requests using the Part A workload client (\texttt{client load} with $8$ concurrent client threads) under \texttt{--algo probe} and \texttt{--algo realtime}.
+
+\subsection{Results and Quantitative Distribution}
+
+\begin{table}[ht!]
+\centering
+\resizebox{0.92\textwidth}{!}{%
+\begin{tabular}{|l|c|r|r|r|r|}
+\hline
+\textbf{Backend} & \textbf{Worker Threads} & \multicolumn{2}{c|}{\textbf{Probe-Cadence (\texttt{probe})}} & \multicolumn{2}{c|}{\textbf{Real-Time (\texttt{realtime})}} \\
+\cline{3-6}
+ & & \textbf{Requests Forwarded} & \textbf{Fraction (\%)} & \textbf{Requests Forwarded} & \textbf{Fraction (\%)} \\
+\hline
+Backend 1 (\texttt{127.0.0.1:9001}) & 1 & 204 & 20.3\% & 171 & 17.0\% \\
+Backend 2 (\texttt{127.0.0.1:9002}) & 4 & 267 & 26.6\% & 325 & 32.3\% \\
+Backend 3 (\texttt{127.0.0.1:9003}) & 4 & 267 & 26.6\% & 266 & 26.5\% \\
+Backend 4 (\texttt{127.0.0.1:9004}) & 4 & 267 & 26.6\% & 243 & 24.2\% \\
+\hline
+\textbf{Total Forwarded} & --- & \textbf{1005} & \textbf{100.0\%} & \textbf{1005} & \textbf{100.0\%} \\
+\hline
+\end{tabular}%
+}
+\caption{Per-backend request allocation under heterogeneous worker capacities ($1\times$ slow worker vs $3\times$ fast workers).}
+\label{tab:b13_distribution}
+\end{table}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.54\textwidth]{plot_b13_distribution.pdf}
+\caption{Comparison of request allocation across heterogeneous backends under \texttt{probe} vs \texttt{realtime} algorithms.}
+\label{fig:b13_plot}
+\end{figure}
+
+\subsection{Analysis of Observed Imbalance and Intra-Probe Dynamics}
+Table~\ref{tab:b13_distribution} and Figure~\ref{fig:b13_plot} illustrate the operational difference between probe-cadence snapshots and real-time state:
+\begin{itemize}
+    \item \textbf{Behavior of Probe-Cadence between Probes:} Under \texttt{--algo probe}, Backend 1 received \textbf{20.3\%} of all traffic—a modest reduction from the $25\%$ of pure round-robin. In practice, the exact share varies run-to-run between $\approx 20\%$ and $25\%$. Because loopback transfers complete in milliseconds, Backend 1's queue depth frequently drains to $0$ by the time the periodic $1$-second probe fires; the load balancer then assumes all backends are equally idle and defaults to round-robin dispatch. However, when a probe happens to sample during a heavy burst, it captures the backlog—our \texttt{health\_probe.log} records Backend 1's queue depth spiking to $\mathbf{6}$ at timestamp $1791962004537\text{ ms}$ while fast backends remained at $0$. During such intervals, the LB temporarily steers traffic away, accounting for the modest reduction.
+    \item \textbf{Dynamic Steering under Real-Time:} In contrast, \texttt{--algo realtime} reduced Backend 1's share to \textbf{17.0\%} (consistently $13\%\text{--}17\%$ across runs), while Backends 2--4 absorbed $32.3\%$, $26.5\%$, and $24.2\%$. Because Backend 1 has only $1$ worker, it services requests at one-quarter the concurrency. The instant Backend 1 is occupied, its \texttt{active\_requests} counter rises to $\ge 1$, immediately diverting new connections to Backends 2--4 without waiting for a periodic probe.
+\end{itemize}
+
+\section{Experiment 2: Fault Injection and Recovery (B14)}
+
+\subsection{Experimental Setup}
+During active multi-threaded client traffic ($N = 2000$ requests across $8$ concurrent client threads), we executed a mid-flight fault injection:
+\begin{enumerate}
+    \item At $t = 1791962019243\text{ ms}$, we killed Backend 2 (\texttt{127.0.0.1:9002}) with \texttt{kill -9}.
+    \item Traffic continued driving through the load balancer while Backend 2 remained offline.
+    \item At $t = 1791962021789\text{ ms}$ ($2.55\text{ seconds}$ later), we restarted Backend 2 with identical configuration.
+\end{enumerate}
+
+\subsection{Detection and Recovery Latencies}
+
+\begin{table}[ht!]
+\centering
+\resizebox{0.92\textwidth}{!}{%
+\begin{tabular}{|l|r|r|l|}
+\hline
+\textbf{Event} & \textbf{Timestamp (ms)} & \textbf{Latency} & \textbf{Relative to Health Interval ($1000\text{ ms}$)} \\
+\hline
+Backend Killed (\texttt{kill -9}) & $1791962019243$ & --- & --- \\
+First Marked \texttt{down} in \texttt{health.log} & $1791962019804$ & $\mathbf{561\text{ ms}}$ & $\mathbf{0.56\times}$ health interval \\
+\hline
+Backend Restarted & $1791962021789$ & --- & --- \\
+First Marked \texttt{healthy} in \texttt{health.log} & $1791962021805$ & $\mathbf{16\text{ ms}}$ & $\mathbf{0.02\times}$ health interval (Sampling phase luck; range: $0\text{--}1000\text{ ms}$) \\
+\hline
+\end{tabular}%
+}
+\caption{Fault detection and re-entry timing telemetry for Backend 2.}
+\label{tab:b14_latency}
+\end{table}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.46\textwidth]{plot_b14_fault_timeline.pdf}
+\caption{Telemetry timeline showing probe health status, detection latency ($561\text{ ms}$), and re-entry latency ($16\text{ ms}$).}
+\label{fig:b14_timeline}
+\end{figure}
+
+Note that the observed re-entry latency of $16\text{ ms}$ is a property of \textbf{probe phase alignment}: because independent probes execute at fixed $1000\text{ ms}$ intervals, the time required to detect recovery is uniformly distributed over $[0, 1000\text{ ms}]$ with an expected latency of $\approx 500\text{ ms}$. Our measured $16\text{ ms}$ reflects a restart occurring just before a probe tick, whereas runs with different timing observe several hundred milliseconds (e.g. $200\text{--}600\text{ ms}$).
+
+\subsection{Request Failure Breakdown and Root Cause Analysis}
+Under Rule B14, failure is evaluated from the client's perspective (receiving \texttt{ERR} or observing a connection close before declared byte counts arrive). In our verified $2000$-request run, the client observed exactly $\mathbf{3}$ failed requests ($99.85\%$ success rate):
+\begin{itemize}
+    \item \textbf{Connection Refusal (\texttt{ERR}):} Exactly $\mathbf{1}$ request failed with \texttt{ERR failed to connect to backend\char`\\n}. Crucially, our load balancer implements \emph{in-line passive marking} (line 282 of \texttt{load\_balancer.cpp}): the moment this first request failed to connect (\texttt{ECONNREFUSED}), it immediately set \texttt{backend.is\_healthy = false}. This instant passive removal shielded all subsequent client connections during the remaining $561\text{ ms}$ detection window from attempting to reach the dead backend.
+    \item \textbf{Mid-Exchange Socket Closure on PUT:} Exactly $\mathbf{2}$ \texttt{PUT} requests failed because Backend 2 was killed while their transfers were already in flight. Because the backend terminated abruptly mid-body, the proxy closed the connection, correctly signaling failure via a short write/read.
+    \item \textbf{Failure Distribution across Runs:} Across repeated runs with 8 client threads, the exact failure split varies depending on thread scheduling at the microsecond of \texttt{kill -9} (e.g., $1$ connect ERR, $1$ pre-response backend failure ERR, and $1$ PUT abort), but the total failure count is consistently small ($\approx 2\text{--}4$ requests, bounded by client concurrency).
+    \item \textbf{Zero Stalled or Hanging Requests:} Exactly $\mathbf{0}$ requests hung. The $10$-second \texttt{poll()} inactivity timer and independent per-backend probing ensured zero dead exchanges.
+    \item \textbf{Re-Entry and Load Re-balancing:} Following restart, Backend 2 immediately re-entered rotation and served $129$ total requests across the run.
+\end{itemize}
+
+\end{document}

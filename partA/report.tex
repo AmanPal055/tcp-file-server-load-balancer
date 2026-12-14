@@ -1,0 +1,187 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.68in]{geometry}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.18}
+
+\title{\vspace{-1.2em}\textbf{COL7524 — Assignment 2 (Part A)\\Link Scheduling in a Multithreaded TCP File Server}\vspace{-0.4em}}
+\author{Entry Numbers: \texttt{2026MCS2258} \quad\&\quad \texttt{2026MCS2655}}
+\date{\vspace{-1.0em}}
+
+\begin{document}
+\maketitle
+
+\section{Server Architecture and Scheduling Policies}
+
+\subsection{Explicit Admission Queue and Threading Architecture (A5)}
+To ensure that the active link-scheduling policy genuinely controls the order in which admitted transfers are served, our server decouples connection admission from request execution using a single explicit shared queue (\texttt{std::deque<Request> request\_queue}) protected by \texttt{std::mutex queue\_mutex} and \texttt{std::condition\_variable queue\_cv}:
+\begin{itemize}
+    \item \textbf{Non-Blocking Admission \& Header Timeout:} The main acceptor thread calls \texttt{accept()}, immediately configures a 5-second receive timeout (\texttt{SO\_RCVTIMEO}) on the client socket so a silent client cannot stall admission, and parses the newline-delimited header via \texttt{read\_line()}. Reading one byte at a time up to \texttt{'\textbackslash n'} leaves any trailing payload bytes inside the kernel socket buffer for the subsequent body reader.
+    \item \textbf{Up-Front Size Resolution:} Before a request enters \texttt{request\_queue}, its transfer size (\texttt{byte\_count} / \texttt{size}) is resolved: for \texttt{GET}, by querying the file size on disk (\texttt{std::ios::ate}); for \texttt{PUT}, by parsing the declared byte count from the request header. Upon admission, \texttt{arrival\_ns} is stamped from \texttt{CLOCK\_MONOTONIC}.
+    \item \textbf{Out-of-Band Health Probes:} \texttt{HEALTH\textbackslash n} requests are answered immediately by the acceptor thread with \texttt{OK <queue\_depth>\textbackslash n} without entering \texttt{request\_queue} or \texttt{metrics.csv}.
+\end{itemize}
+
+\subsection{Implementation of the Four Scheduling Policies (A10--A16)}
+A pool of \texttt{server\_threads} worker threads pops requests from \texttt{request\_queue} and executes one scheduling round per pop:
+\begin{enumerate}
+    \item \textbf{First-Come, First-Served (\texttt{fcfs}, A10):} Workers pop from the front of \texttt{request\_queue} (\texttt{front()} / \texttt{pop\_front()}) and grant a full-file byte allowance (\texttt{byte\_count - bytes\_sent}), completing the transfer in exactly $1$ round.
+    \item \textbf{Shortest Job First (\texttt{sjf}, A11):} Workers scan \texttt{request\_queue} using \texttt{std::min\_element} over \texttt{req.size} (breaking ties by arrival order) and transfer the entire request in $1$ round without aging.
+    \item \textbf{Round Robin (\texttt{rr}, A12--A14):} Workers pop from the front of \texttt{request\_queue} with a per-round byte allowance of $Q$ (\texttt{--quantum}).
+    \begin{itemize}
+        \item \emph{GET Path (Line-Granular, A6, A8, A13, A14):} The worker seeks to \texttt{req.bytes\_sent} and reads complete lines (including the terminating \texttt{'\textbackslash n'}, or up to EOF on an unterminated final line). Lines are batched in groups of up to \texttt{--p} lines and sent while $\text{line\_len} \le \text{remaining\_allowance}$. As soon as the next line exceeds $\text{remaining\_allowance}$, the round ends and the unused allowance is added to \texttt{req.forfeited\_bytes}. Under \textbf{Rule A14}, if $\text{sent\_this\_round} == 0$ and the very next line satisfies $\text{line\_len} > Q$, that line is transmitted in full (overrunning $Q$) and the round terminates immediately.
+        \item \emph{PUT Path (Byte-Exact, A9, A13):} The worker reads exactly $\min(\text{remaining\_bytes}, Q)$ raw bytes from the client socket into \texttt{req.put\_buffer} without scanning for newlines. Because preempted \texttt{PUT} rounds consume their exact allowance, \texttt{forfeited\_bytes} is always $0$ on \texttt{PUT}.
+    \end{itemize}
+    \item \textbf{Deficit Round Robin (\texttt{drr}, A15--A16):} Each request carries \texttt{req.deficit} (initialised to $0$). At the start of each round, $\text{allowance} = \text{req.deficit} + Q$. When a \texttt{GET} round ends before completion because the next line exceeds $\text{remaining\_allowance}$, the unused allowance is saved in \texttt{req.deficit} rather than forfeited (\texttt{forfeited\_bytes = 0}). Following \textbf{Rule A16}, \texttt{drr} is implemented \emph{without} the A14 overrun escape hatch: a line of length $L > Q$ waits until $\text{deficit} + Q \ge L$ (at most $\lceil L/Q \rceil$ rounds). When the request completes, its remaining deficit is discarded.
+\end{enumerate}
+
+\subsection{Preemption State Preservation (A17) and Atomic Storage}
+When a request is preempted ($\text{bytes\_sent} < \text{byte\_count}$), its socket descriptor \texttt{client\_fd} remains open and the \texttt{Request} object is pushed to the tail of \texttt{request\_queue} retaining:
+(i) \texttt{bytes\_sent} (file/transfer byte offset),
+(ii) \texttt{put\_buffer} (bytes already read from the socket on \texttt{PUT}),
+(iii) \texttt{deficit} (under \texttt{drr}), and
+(iv) instrumentation fields (\texttt{arrival\_ns}, \texttt{start\_ns}, \texttt{rounds}, \texttt{forfeited\_bytes}).
+Crucially, \texttt{start\_ns} is recorded \emph{only} on the first pickup (\texttt{req.rounds == 0}, A18), and protocol response headers (\texttt{OK <size>\textbackslash n} on \texttt{GET}; initial \texttt{OK 0\textbackslash n} on \texttt{PUT}) are emitted only on round $1$. On \texttt{PUT} completion, \texttt{put\_buffer} is written to a temporary file and atomically moved into place via POSIX \texttt{std::rename()} so concurrent \texttt{GET} workers never observe a truncated file.
+
+\section{Experimental Setup and Workload Composition (A27, A28)}
+\begin{itemize}
+    \item \textbf{Thread Counts \& Load Driver:} The reference configuration uses \texttt{server\_threads = 4} and \texttt{client\_threads = 8} (with single-worker runs using \texttt{server\_threads = 1}, \texttt{client\_threads = 8}). For each run, \texttt{./client load ./workload --requests 1000} first seeds the server with $5$ \texttt{PUT} requests (excluded from all reported metrics per A4) and then issues $N = 1000$ closed-loop requests choosing a random workload file and random verb (50\% \texttt{GET}, 50\% \texttt{PUT}).
+    \item \textbf{Quantum Choice:} We selected $Q = 4096\text{ bytes}$ ($4\text{ KB}$, within the $2\text{--}16\text{ KB}$ range) so that medium ($\sim 30\text{ KB}$) and large ($\sim 150\text{ KB}$) transfers undergo $8\text{--}48$ scheduling rounds.
+\end{itemize}
+
+\begin{table}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{|l|l|r|l|r|r|}
+\hline
+\textbf{Filename} & \textbf{Size Class} & \textbf{Bytes} & \textbf{Line-Length Structure} & \textbf{GET Rounds (RR)} & \textbf{GET Rounds (DRR)} \\
+\hline
+\texttt{small\_short.txt}  & Small ($\sim 1\text{ KB}$)   & $1,024$   & $16$ lines $\times\ 64\text{ B}$                         & $1$  & $1$  \\
+\texttt{medium\_short.txt} & Medium ($\sim 30\text{ KB}$) & $30,720$  & $480$ lines $\times\ 64\text{ B}$                        & $8$  & $8$  \\
+\texttt{medium\_long.txt}  & Medium ($\sim 30\text{ KB}$) & $30,800$  & $14$ lines $\times\ 2,200\text{ B}$ ($> Q/2$)            & $14$ & $8$  \\
+\texttt{large\_short.txt}  & Large ($\sim 150\text{ KB}$) & $153,600$ & $2,400$ lines $\times\ 64\text{ B}$                      & $38$ & $38$ \\
+\texttt{large\_long.txt}   & Large ($\sim 150\text{ KB}$) & $153,600$ & $16$ blocks of $[2200\text{B}, 2200\text{B}, 5200\text{B (>Q)}]$ & $48$ & $38$ \\
+\hline
+\end{tabular}%
+}
+\caption{Workload composition across size and line-length axes ($Q = 4096\text{ bytes}$).}
+\end{table}
+
+\section{Experimental Results (A28, A21)}
+
+Table 2 reports the queue waiting times ($\text{waiting} = \text{start\_ns} - \text{arrival\_ns}$) at $p_{50}$ and $p_{99}$ (nearest-rank, A22) and overall throughput ($\text{throughput} = N / (\max(\text{finish}) - \min(\text{arrival}))$, A20) across all six runs. Figures 1 and 2 visualise these metrics.
+
+\begin{table}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{|l|c|r|r|r|r|}
+\hline
+\textbf{Run / Policy} & \textbf{Server Threads} & \textbf{Requests ($N$)} & \textbf{Waiting $p_{50}$ (ms)} & \textbf{Waiting $p_{99}$ (ms)} & \textbf{Throughput (req/s)} \\
+\hline
+1. \texttt{fcfs} (Reference) & $4$ & $1000$ & $0.370$ & $3.379$ & $5414.72$ \\
+2. \texttt{sjf}  (Reference) & $4$ & $1000$ & $0.262$ & $3.857$ & $5114.44$ \\
+3. \texttt{rr}   (Reference, $Q=4096$) & $4$ & $1000$ & $0.029$ & $0.165$ & $4916.85$ \\
+4. \texttt{drr}  (Reference, $Q=4096$) & $4$ & $1000$ & $0.032$ & $0.143$ & $5571.03$ \\
+\hline
+5. \texttt{fcfs} (Single Worker) & $1$ & $1000$ & $4.161$ & $12.635$ & $1632.62$ \\
+6. \texttt{rr}   (Single Worker, $Q=4096$) & $1$ & $1000$ & $0.211$ & $0.825$ & $1322.81$ \\
+\hline
+\end{tabular}%
+}
+\caption{Per-run queue waiting time ($p_{50}$, $p_{99}$) and throughput across all 6 experimental configurations (A28).}
+\end{table}
+
+\begin{figure}[ht!]
+\centering
+\begin{minipage}{0.49\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{plot_waiting_times.pdf}
+    \caption{Waiting time ($p_{50}$ and $p_{99}$, log scale) across all 6 runs.}
+\end{minipage}\hfill
+\begin{minipage}{0.49\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{plot_throughput.pdf}
+    \caption{System throughput (requests/sec) across all 6 runs.}
+\end{minipage}
+\end{figure}
+
+\textbf{Effect of Single-Worker Isolation (\texttt{server\_threads = 1}):} Runs 5 and 6 isolate scheduling from thread parallelism. With a single worker under \texttt{fcfs}, any arriving request must wait for all preceding full file transfers ($30\text{--}150\text{ KB}$) to finish, yielding a high median wait of $4.161\text{ ms}$ and $p_{99}$ wait of $12.635\text{ ms}$. Under \texttt{rr} with the same single worker, active transfers are preempted every $4\text{ KB}$, allowing newly admitted requests to receive their first quantum slice almost immediately—slashing waiting $p_{50}$ by $\mathbf{19.7\times}$ (to $0.211\text{ ms}$) and $p_{99}$ by $\mathbf{15.3\times}$ (to $0.825\text{ ms}$), at a modest throughput cost ($1632.62 \to 1322.81\text{ req/s}$) due to context-switching and file re-seeking across rounds.
+
+\begin{table}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{|l|r|r|r|r|r|r|}
+\hline
+ & \multicolumn{2}{c|}{\textbf{Small ($\sim 1\text{ KB}$)}} & \multicolumn{2}{c|}{\textbf{Medium ($\sim 30\text{ KB}$)}} & \multicolumn{2}{c|}{\textbf{Large ($\sim 150\text{ KB}$)}} \\
+\cline{2-7}
+\textbf{Policy (4 Threads)} & \textbf{Median (ns/B)} & \textbf{$p_{99}$ (ns/B)} & \textbf{Median (ns/B)} & \textbf{$p_{99}$ (ns/B)} & \textbf{Median (ns/B)} & \textbf{$p_{99}$ (ns/B)} \\
+\hline
+\texttt{fcfs} & $506.19$ & $4185.08$ & $24.83$ & $133.20$ & $6.23$  & $49.22$ \\
+\texttt{sjf}  & $222.78$ & $2524.21$ & $14.83$ & $129.23$ & $13.60$ & $59.98$ \\
+\texttt{rr}   & $139.10$ & $1817.45$ & $21.55$ & $95.53$  & $13.78$ & $51.62$ \\
+\texttt{drr}  & $133.66$ & $1581.63$ & $16.45$ & $70.83$  & $11.63$ & $45.02$ \\
+\hline
+\end{tabular}%
+}
+\caption{Normalised slowdown ($\text{response\_ns} / \text{bytes}$, in ns/byte) by size class at the reference configuration (A21).}
+\end{table}
+
+\section{Comparison of RR vs.\ DRR on Long-Line Workloads (A29)}
+
+\begin{table}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{|l|r|r|r|r|r|r|}
+\hline
+ & \multicolumn{3}{c|}{\textbf{Round Robin (\texttt{rr}, $Q=4096$)}} & \multicolumn{3}{c|}{\textbf{Deficit Round Robin (\texttt{drr}, $Q=4096$)}} \\
+\cline{2-7}
+\textbf{Category / File} & \textbf{Total Forfeited (B)} & \textbf{GET Rounds} & \textbf{Slowdown $p_{50}$ / $p_{99}$} & \textbf{Total Forfeited (B)} & \textbf{GET Rounds} & \textbf{Slowdown $p_{50}$ / $p_{99}$} \\
+\hline
+Small Class ($\sim 1\text{ KB}$)   & $0$         & $1.00$  & $139.10$ / $1817.45$ & $0$ & $1.00$  & $133.66$ / $1581.63$ \\
+Medium Class ($\sim 30\text{ KB}$) & $2,686,632$ & $11.15$ & $21.55$ / $95.53$    & $0$ & $8.00$  & $16.45$ / $70.83$    \\
+Large Class ($\sim 150\text{ KB}$) & $6,613,248$ & $43.68$ & $13.78$ / $51.62$    & $0$ & $38.00$ & $11.63$ / $45.02$    \\
+\hline
+\texttt{medium\_long.txt} ($2200\text{ B}$ lines) & $2,686,632$ ($24,648$/GET) & $14.00$ & $17.79$ / $95.53$ & $0$ & $8.00$ & $12.86$ / $43.87$ \\
+\texttt{large\_long.txt} ($2200\text{ B}, 5200\text{ B}$) & $6,613,248$ ($60,672$/GET) & $48.00$ & $11.28$ / $35.14$ & $0$ & $38.00$ & $10.60$ / $21.82$ \\
+\textbf{All Long-Line Files Combined} & $\mathbf{9,299,880}$ & --- & $\mathbf{14.98}$ / $\mathbf{78.71}$ & $\mathbf{0}$ & --- & $\mathbf{11.73}$ / $\mathbf{39.17}$ \\
+\hline
+\end{tabular}%
+}
+\caption{RR vs.\ DRR comparison at the reference configuration ($Q = 4096\text{ B}$): forfeited bytes, GET rounds, and normalised slowdown (ns/B).}
+\end{table}
+
+\begin{figure}[ht!]
+\centering
+\begin{minipage}{0.49\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{plot_slowdown.pdf}
+    \caption{$p_{99}$ normalised slowdown by size class (A21).}
+\end{minipage}\hfill
+\begin{minipage}{0.49\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{plot_rr_vs_drr.pdf}
+    \caption{RR vs.\ DRR GET rounds and $p_{99}$ slowdown on long lines.}
+\end{minipage}
+\end{figure}
+
+\begin{itemize}
+    \item \textbf{Why Long-Line Files Lose Allowance Under RR:} Because \texttt{GET} cannot split a line across rounds (A6, A13), any line exceeding the remaining byte allowance terminates the round early. In \texttt{medium\_long.txt} ($14$ lines of $2,200\text{ B}$), each $4,096\text{ B}$ round transmits one $2,200\text{ B}$ line leaving $1,896\text{ B}$, which cannot fit the next $2,200\text{ B}$ line. Under \texttt{rr}, those $1,896\text{ B}$ ($46.3\%$ of the quantum) are discarded at every preemption—forfeiting $13 \times 1,896 = \mathbf{24,648\text{ B}}$ per \texttt{GET} ($2,686,632\text{ B}$ across $109$ \texttt{GET}s) and stretching the transfer from $8$ to $\mathbf{14\text{ rounds}}$. Similarly, each $9,600\text{ B}$ block $[2200\text{B}, 2200\text{B}, 5200\text{B}]$ in \texttt{large\_long.txt} forfeits $2 \times 1,896 = 3,792\text{ B}$ on the first two lines before triggering \textbf{Rule A14} on the $5,200\text{ B}$ line, forfeiting $\mathbf{60,672\text{ B}}$ per \texttt{GET} ($6,613,248\text{ B}$ across $109$ \texttt{GET}s) and requiring $\mathbf{48\text{ rounds}}$.
+    \item \textbf{How Often Rule A14 Fired:} Each \texttt{GET} of \texttt{large\_long.txt} contains $16$ lines of $5,200\text{ B} > Q$. In our reference 4-thread \texttt{rr} run ($109$ \texttt{GET}s of \texttt{large\_long.txt}), Rule A14 fired exactly $109 \times 16 = \mathbf{1,744\text{ times}}$. In the 1-thread \texttt{rr} run ($83$ \texttt{GET}s of \texttt{large\_long.txt}), Rule A14 fired $83 \times 16 = \mathbf{1,328\text{ times}}$.
+    \item \textbf{What the Deficit Counter Recovers \& Effect of Omitting A14 (A16):} Under \texttt{drr}, the $1,896\text{ B}$ remainder is saved in \texttt{req.deficit}, giving the next round $1,896 + 4,096 = 5,992\text{ B}$—enough to send two $2,200\text{ B}$ lines or accumulate across two rounds ($3,792 + 4,096 = 7,888\text{ B}$) to send the $5,200\text{ B}$ line without needing A14. Consequently, \texttt{drr} reduces \texttt{forfeited\_bytes} to $\mathbf{0}$, cuts \texttt{GET} rounds from $14 \to 8$ on \texttt{medium\_long.txt} and $48 \to 38$ on \texttt{large\_long.txt}, and halves the combined long-line $p_{99}$ slowdown from $\mathbf{78.71\text{ ns/B}}$ to $\mathbf{39.17\text{ ns/B}}$. Implementing \texttt{drr} without A14 (A16) \emph{costs} up to $\lceil L/Q \rceil - 1$ empty accumulation rounds when a line $L > \text{deficit} + Q$ is encountered, but \emph{buys} strict byte-rate fairness: no flow can ever steal extra bandwidth by overrunning $Q$ via giant lines.
+\end{itemize}
+
+\section{Trade-Offs Observed: Who Each Policy Penalises \& SJF Starvation}
+From the normalised slowdown table (Table 3) and Figure 3:
+\begin{enumerate}
+    \item \textbf{FCFS Penalises Small Requests (Head-of-Line Blocking):} Under \texttt{fcfs}, a $1\text{ KB}$ request queued behind four $150\text{ KB}$ transfers waits just as long as a large request, causing small requests to suffer a massive median slowdown of $506.19\text{ ns/B}$ and $p_{99}$ of $4185.08\text{ ns/B}$ while large requests enjoy the lowest median slowdown ($6.23\text{ ns/B}$).
+    \item \textbf{SJF Prioritises Small Requests but Starves/Penalises Large Requests (A11):} Under \texttt{sjf}, $1\text{ KB}$ and $30\text{ KB}$ requests always jump ahead of $150\text{ KB}$ requests in \texttt{request\_queue}. This cuts small-file median slowdown by more than half ($506.19 \to 222.78\text{ ns/B}$, $p_{99}$ $4185.08 \to 2524.21\text{ ns/B}$), but \textbf{starves large $150\text{ KB}$ requests} whenever smaller requests arrive continuously: large-file median slowdown more than doubles ($6.23 \to 13.60\text{ ns/B}$), large-file $p_{99}$ slowdown worsens ($49.22 \to 59.98\text{ ns/B}$), and overall tail waiting time ($p_{99}$) rises from $3.379\text{ ms}$ (\texttt{fcfs}) to $3.857\text{ ms}$ (\texttt{sjf}).
+    \item \textbf{RR Protects Small Requests and Eliminates Starvation, but Penalises Long-Line GETs:} Because a $1\text{ KB}$ request completes within its very first $4\text{ KB}$ quantum, \texttt{rr} achieves low small-file slowdown ($139.10\text{ ns/B}$ median, $1817.45\text{ ns/B}$ $p_{99}$) and $20\times$ lower tail waiting time ($0.165\text{ ms}$), but penalises \texttt{GET} files whose line lengths poorly divide $Q$ due to forfeited byte allowances.
+    \item \textbf{DRR Achieves the Best Overall Fairness Across Both Axes:} By preserving unused quantum allowances across rounds, \texttt{drr} matches \texttt{rr}'s fast response for small files ($133.66\text{ ns/B}$ median) while eliminating line-length forfeiture on medium and large files, achieving the lowest $p_{99}$ slowdown across all three size classes ($1581.63$, $70.83$, and $45.02\text{ ns/B}$) and the highest overall throughput ($5571.03\text{ req/s}$).
+\end{enumerate}
+
+\end{document}

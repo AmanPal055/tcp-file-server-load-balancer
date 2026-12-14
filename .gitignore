@@ -1,0 +1,27 @@
+# Compiled binaries
+partA/server
+partA/client
+partB/load_balancer
+partB/client_verifier
+
+# Submission archives
+*.zip
+
+# Temporary runtime & test artifacts
+partA/metrics.csv
+partA/small_short.txt
+partB/backend_data/
+partB/backend_*.log
+partB/backend_cfg_*.json
+partB/backend_pids.txt
+partB/lb_*.out
+partB/client_*.out
+partB/metrics_b900*.csv
+partB/health.log
+partB/report_partB.pdf
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc

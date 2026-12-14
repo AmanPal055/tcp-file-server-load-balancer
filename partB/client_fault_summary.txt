@@ -1,0 +1,9 @@
+=== Client-Side Request Outcome Verification (Rule B14) ===
+Total Requests Executed:                                    2000
+Total Succeeded:                                            1996
+Total Failed:                                               4
+  - ERR 'failed to connect to backend' (ECONNREFUSED):      2
+  - ERR 'backend failure' (died before response bytes):     0
+  - Short read on GET body (socket closed mid-stream):      0
+  - Abrupt socket close mid-exchange on PUT:                2
+  - Other protocol errors:                                  0
